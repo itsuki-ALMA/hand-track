@@ -57,6 +57,10 @@ class HandTracker:
         self.mouse_smooth_x, self.mouse_smooth_y = 0, 0
         self.mouse_alpha = 0.8 # Resposta ultra-rápida para o mouse
 
+        # Estado dos cliques
+        self.left_click_active = False
+        self.right_click_active = False
+
         # Paleta de cores para os 21 pontos (BGR)
         self.colors = [
             (255, 255, 255), (0, 0, 255), (0, 0, 255), (0, 0, 255), (0, 0, 255),
@@ -104,28 +108,8 @@ class HandTracker:
                 self.prev_landmarks[side] = new_points_raw
                 final_hands_to_draw.append((side, processed_points, False))
 
-                # GESTO DE VOLUME (Mão Direita + Formato C)
-                if side == "Right" and self.volume:
-                    m_encolhido = hand_landmarks[12].y > hand_landmarks[10].y
-                    a_encolhido = hand_landmarks[16].y > hand_landmarks[14].y
-                    min_encolhido = hand_landmarks[20].y > hand_landmarks[18].y
-
-                    if m_encolhido and a_encolhido and min_encolhido:
-                        t, i_pt = processed_points[4], processed_points[8]
-                        dist = math.hypot(i_pt['x'] - t['x'], i_pt['y'] - t['y'])
-                        vol = np.interp(dist, [30, 200], [self.min_vol, self.max_vol])
-                        vol_bar = np.interp(dist, [30, 200], [400, 150])
-                        vol_per = np.interp(dist, [30, 200], [0, 100])
-                        try:
-                            self.volume.SetMasterVolumeLevel(vol, None)
-                            cv2.line(frame, (t['x'], t['y']), (i_pt['x'], i_pt['y']), (255, 0, 255), 3)
-                            cv2.rectangle(frame, (50, 150), (85, 400), (0, 255, 0), 3)
-                            cv2.rectangle(frame, (50, int(vol_bar)), (85, 400), (0, 255, 0), cv2.FILLED)
-                            cv2.putText(frame, f'VOLUME: {int(vol_per)}%', (40, 450), cv2.FONT_HERSHEY_COMPLEX, 1, (0, 255, 0), 3)
-                        except: pass
-
-                # GESTO DE MOUSE (Mão Esquerda + Indicador Apontado)
-                if side == "Left":
+                # GESTO DE MOUSE (Mão Direita + Indicador Apontado)
+                if side == "Right":
                     # Indicador (8) esticado, outros encolhidos
                     i_esticado = hand_landmarks[8].y < hand_landmarks[6].y
                     m_encolhido = hand_landmarks[12].y > hand_landmarks[10].y
@@ -133,15 +117,18 @@ class HandTracker:
                     min_encolhido = hand_landmarks[20].y > hand_landmarks[18].y
 
                     if i_esticado and m_encolhido and a_encolhido and min_encolhido:
-                        # Pegamos a posição bruta para o mouse ser mais rápido
+                        # Pegamos a posição bruta
                         raw_idx_x, raw_idx_y = hand_landmarks[8].x, hand_landmarks[8].y
                         
-                        # Mapear coordenadas (0.2 a 0.8 do frame para 100% da tela)
-                        target_x = np.interp(raw_idx_x, [0.2, 0.8], [0, self.screen_w])
-                        target_y = np.interp(raw_idx_y, [0.2, 0.8], [0, self.screen_h])
+                        # Margem confortável para não precisar esticar o braço até o limite da câmera
+                        margin_x = w * 0.15  # 15% da largura
+                        margin_y = h * 0.20  # 20% da altura
+                        min_x, max_x = margin_x / w, (w - margin_x) / w
+                        min_y, max_y = margin_y / h, (h - margin_y) / h
                         
-                        # Inverter X (efeito espelho)
-                        target_x = self.screen_w - target_x
+                        # Mapear coordenadas com a folga para 100% da tela
+                        target_x = np.interp(raw_idx_x, [min_x, max_x], [0, self.screen_w])
+                        target_y = np.interp(raw_idx_y, [min_y, max_y], [0, self.screen_h])
                         
                         # Suavização rápida exclusiva para o mouse
                         self.mouse_smooth_x = self.mouse_alpha * target_x + (1 - self.mouse_alpha) * self.mouse_smooth_x
@@ -149,9 +136,68 @@ class HandTracker:
                         
                         pyautogui.moveTo(int(self.mouse_smooth_x), int(self.mouse_smooth_y), _pause=False)
                         
+                        # Desenha retângulo da área ativa
+                        cv2.rectangle(frame, (int(margin_x), int(margin_y)), (int(w - margin_x), int(h - margin_y)), (0, 255, 0), 2)
+                        
                         cv2.circle(frame, (processed_points[8]['x'], processed_points[8]['y']), 15, (255, 255, 255), 2)
                         cv2.putText(frame, "MODO MOUSE", (processed_points[8]['x'], processed_points[8]['y'] - 40), 
                                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+
+                # GESTOS DA MÃO ESQUERDA (Clique e Volume)
+                if side == "Left":
+                    m_encolhido = hand_landmarks[12].y > hand_landmarks[10].y
+                    a_encolhido = hand_landmarks[16].y > hand_landmarks[14].y
+                    min_encolhido = hand_landmarks[20].y > hand_landmarks[18].y
+                    
+                    a_esticado = hand_landmarks[16].y < hand_landmarks[14].y
+                    min_esticado = hand_landmarks[20].y < hand_landmarks[18].y
+
+                    # VOLUME: Requer os outros dedos encolhidos
+                    if m_encolhido and a_encolhido and min_encolhido and self.volume:
+                        t, i_pt = processed_points[4], processed_points[8]
+                        dist = math.hypot(i_pt['x'] - t['x'], i_pt['y'] - t['y'])
+                        vol_scalar = np.interp(dist, [30, 200], [0.0, 1.0])
+                        vol_bar = np.interp(dist, [30, 200], [400, 150])
+                        vol_per = np.interp(dist, [30, 200], [0, 100])
+                        try:
+                            self.volume.SetMasterVolumeLevelScalar(vol_scalar, None)
+                            cv2.line(frame, (t['x'], t['y']), (i_pt['x'], i_pt['y']), (255, 0, 255), 3)
+                            cv2.rectangle(frame, (50, 150), (85, 400), (0, 255, 0), 3)
+                            cv2.rectangle(frame, (50, int(vol_bar)), (85, 400), (0, 255, 0), cv2.FILLED)
+                            cv2.putText(frame, f'VOLUME: {int(vol_per)}%', (40, 450), cv2.FONT_HERSHEY_COMPLEX, 1, (0, 255, 0), 3)
+                        except Exception as e:
+                            print(f"Erro ao alterar o volume: {e}")
+
+                    # CLIQUE: Requer os outros dedos esticados (abertos) para não dar conflito com volume
+                    elif a_esticado and min_esticado:
+                        t_pt = processed_points[4]
+                        i_pt = processed_points[8]
+                        m_pt = processed_points[12]
+                        
+                        dist_right = math.hypot(i_pt['x'] - t_pt['x'], i_pt['y'] - t_pt['y'])
+                        dist_left = math.hypot(m_pt['x'] - t_pt['x'], m_pt['y'] - t_pt['y'])
+                        
+                        click_threshold = 40
+                        
+                        # Clique Direito: Indicador no Dedão
+                        if dist_right < click_threshold:
+                            if not self.right_click_active:
+                                pyautogui.click(button='right')
+                                self.right_click_active = True
+                            cv2.circle(frame, (i_pt['x'], i_pt['y']), 15, (0, 255, 0), cv2.FILLED)
+                            cv2.putText(frame, "CLIQUE DIREITO", (i_pt['x'] + 20, i_pt['y']), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+                        else:
+                            self.right_click_active = False
+
+                        # Clique Esquerdo: Médio no Dedão
+                        if dist_left < click_threshold:
+                            if not self.left_click_active:
+                                pyautogui.click(button='left')
+                                self.left_click_active = True
+                            cv2.circle(frame, (m_pt['x'], m_pt['y']), 15, (255, 0, 0), cv2.FILLED)
+                            cv2.putText(frame, "CLIQUE ESQUERDO", (m_pt['x'] + 20, m_pt['y']), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 0, 0), 2)
+                        else:
+                            self.left_click_active = False
 
         for side in ["Left", "Right"]:
             if side not in detected_sides and side in self.prev_landmarks:
